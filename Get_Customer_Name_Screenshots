@@ -1,0 +1,275 @@
+import os
+import time
+import csv
+from pathlib import Path
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
+
+from screeninfo import get_monitors
+from mss import mss
+from PIL import Image
+
+# ----------------------------------------------------------------------
+# PATHS & CONFIG
+# ----------------------------------------------------------------------
+
+# Folder where THIS script lives
+SCRIPT_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
+
+# CSV file with Customer internal IDs (in same folder as script)
+CUSTOMERS_CSV = SCRIPT_DIR / "customers.csv"
+
+# New CSV file to log results
+RESULTS_CSV = SCRIPT_DIR / "screenshot_log.csv"
+
+# Your Okta SSO link for NetSuite
+NETSUITE_SSO_URL = "https://sentinelone.okta.com/home/netsuite/0oa9hasvh3zyv1u6b357/82"
+
+# Global variable to store the dynamically created screenshot folder
+CUSTOMER_SCREENSHOT_DIR: Path # <-- VARIABLE DECLARATION, NO STATIC PATH HERE
+
+# Monitor configuration: 1 = primary, 2 = second, etc.
+MONITOR_INDEX = 2  # Force use of monitor 2
+
+# Zoom level for NetSuite page before capture
+PAGE_ZOOM = "80%"
+
+
+# ----------------------------------------------------------------------
+# FOLDER SETUP (NEW FUNCTION)
+# ----------------------------------------------------------------------
+
+def setup_output_folder(base_dir: Path) -> Path:
+    """
+    Creates a unique, timestamped output folder for screenshots.
+    Example path: .../screenshots/customer_screenshots_20251121_123456
+    """
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    # Base folder 'screenshots' with a timestamped subfolder
+    out = base_dir / "screenshots" / f"customer_screenshots_{timestamp}"
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"✅ Screenshots will be saved in: {out}")
+    return out
+
+# ----------------------------------------------------------------------
+# CSV LOADING
+# ----------------------------------------------------------------------
+
+def load_customer_data_from_csv(csv_path: Path) -> list[dict[str, str]]:
+    """
+    Load Customer internal IDs and Names from a CSV file.
+    """
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV file not found: {csv_path}")
+
+    customer_data: list[dict[str, str]] = []
+
+    with csv_path.open(mode="r", newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        required_fields = ["CustomerInternalID", "CustomerName"]
+        
+        # Check for required fields
+        if not all(field in reader.fieldnames for field in required_fields):
+            raise ValueError(
+                f"CSV must contain both '{required_fields[0]}' and '{required_fields[1]}' columns. Found columns: {reader.fieldnames}"
+            )
+
+        for row in reader:
+            cid = (row.get("CustomerInternalID") or "").strip()
+            cname = (row.get("CustomerName") or "").strip()
+            
+            if cid:
+                # Store the ID and the name from the CSV
+                customer_data.append({"id": cid, "name": cname if cname else "Name Missing in CSV"})
+
+    if not customer_data:
+        raise ValueError("No CustomerInternalID values found in CSV.")
+
+    print(f"✅ Loaded {len(customer_data)} customer records from {csv_path.name}")
+    return customer_data
+
+
+# ----------------------------------------------------------------------
+# RESULTS LOGGING
+# ----------------------------------------------------------------------
+
+# (Omitted unchanged/commented-out functions for brevity)
+
+# ==========================
+# WEBDRIVER SETUP (FORCE MONITOR 2)
+# ==========================
+
+def create_driver(headless: bool = False) -> webdriver.Chrome:
+    options = Options()
+
+    if headless:
+        options.add_argument("--headless=new")
+
+    monitors = get_monitors()
+
+    if MONITOR_INDEX < 1 or MONITOR_INDEX > len(monitors):
+        raise ValueError(
+            f"Monitor {MONITOR_INDEX} not found. Detected monitors: {len(monitors)}"
+        )
+
+    target = monitors[MONITOR_INDEX - 1]  # screeninfo is 0-based
+
+    print(f"🖥 Moving Chrome to Monitor {MONITOR_INDEX}")
+    print(f"   x={target.x}, y={target.y}")
+
+    driver = webdriver.Chrome(options=options)
+
+    # Move window to Monitor N first
+    driver.set_window_position(target.x, target.y)
+
+    # Small delay so Windows registers new monitor context
+    time.sleep(0.3)
+
+    # TRUE maximize (respects taskbar / work area)
+    driver.maximize_window()
+
+    driver.implicitly_wait(10)
+    return driver
+
+
+# ----------------------------------------------------------------------
+# NETSUITE / SSO ACTIONS (NO CHANGE)
+# ----------------------------------------------------------------------
+
+def login_to_netsuite_via_sso(driver: webdriver.Chrome) -> None:
+    """
+    Open the Okta SSO link and wait until NetSuite loads.
+    You complete the Okta/MFA steps manually in the opened browser.
+    """
+    driver.get(NETSUITE_SSO_URL)
+    wait = WebDriverWait(driver, 300) # up to 5 minutes for MFA
+
+    print("✅ Opened Okta SSO URL.")
+    print("   Complete Okta login / MFA if prompted in the browser window.")
+    print("   The script will continue once NetSuite is detected...")
+
+    # Wait until the global search box appears (means NetSuite UI is loaded)
+    try:
+        wait.until(
+            EC.presence_of_element_located((By.ID, "uif43_input"))
+        )
+    except TimeoutException:
+        print("❌ Timeout while waiting for NetSuite UI to load. Did you complete the SSO/MFA?")
+        raise
+
+    print("✅ NetSuite is loaded (global search box detected).")
+
+
+def get_netsuite_host(driver: webdriver.Chrome) -> str:
+    """
+    Extract the NetSuite host (e.g., '12345.app.netsuite.com')
+    from the current URL after SSO login.
+    """
+    current_url = driver.current_url
+    parts = current_url.split("/")
+    if len(parts) < 3:
+        raise ValueError(f"Unexpected NetSuite URL format: {current_url}")
+    host = parts[2]
+    print(f"✅ Using NetSuite host: {host}")
+    return host
+
+
+# ----------------------------------------------------------------------
+# CUSTOMER NAVIGATION & SCREENSHOTS
+# ----------------------------------------------------------------------
+
+def navigate_to_customer(driver: webdriver.Chrome, host: str, customer_id: str) -> None:
+    """
+    Navigate directly to a Customer record using its internal ID.
+    """
+    customer_url = f"https://{host}/app/common/entity/custjob.nl?id={customer_id}"
+    driver.get(customer_url)
+    print(f"  ↳ Opened Customer internal ID {customer_id} page.")
+
+
+def take_customer_screenshot(driver: webdriver.Chrome, cname: str) -> Path:
+    """
+    Save a screenshot of the current Customer record page and return the file path.
+    The cname parameter is used for the filename.
+    """
+    # NOTE: The CUSTOMER_SCREENSHOT_DIR is now a dynamic path set in main()
+    # No need to call .mkdir() here, as it's done once in main().
+    filename = CUSTOMER_SCREENSHOT_DIR / f"{cname}_customer.png"
+    driver.save_screenshot(str(filename))
+    print(f"  ↳ Saved screenshot: {filename.name}")
+    return filename
+
+
+# ----------------------------------------------------------------------
+# MAIN
+# ----------------------------------------------------------------------
+
+def main():
+    # Make CUSTOMER_SCREENSHOT_DIR settable within this function
+    global CUSTOMER_SCREENSHOT_DIR # <--- IMPORTANT: Access the global variable
+
+    # 1) Load customer internal IDs and Names from CSV
+    try:
+        customer_data = load_customer_data_from_csv(CUSTOMERS_CSV)
+    except Exception as e:
+        print(f"FATAL ERROR: Could not load customer data. {e}")
+        return
+
+    # **2) Setup the unique output folder**
+    CUSTOMER_SCREENSHOT_DIR = setup_output_folder(SCRIPT_DIR)
+    
+#    # 3) Initialize results log
+#    init_results_log(RESULTS_CSV)
+
+    # 4) Start browser
+    driver = create_driver(headless=False)
+
+    try:
+        # 5) Log into NetSuite using Okta SSO
+        login_to_netsuite_via_sso(driver)
+
+        # 6) Determine NetSuite host
+        host = get_netsuite_host(driver)
+
+        # 7) Loop through customer data
+        for data in customer_data:
+            cid = data["id"]
+            csv_cname = data["name"] # Name from the input CSV
+
+            print(f"\nProcessing Customer internal ID: {cid} (CSV Name: {csv_cname})")
+            
+            # --- Initialize log variables for this customer ---
+            final_name = csv_cname
+            screenshot_filename = ""
+            status = "SUCCESS"
+
+            try:
+                # Navigate
+                navigate_to_customer(driver, host, cid)
+                time.sleep(2) # small pause to ensure full render
+
+                # Take Screenshot: FIX APPLIED HERE - using csv_cname for the filename
+                screenshot_path = take_customer_screenshot(driver, csv_cname)
+                screenshot_filename = screenshot_path.name
+                
+            except Exception as e:
+                status = f"ERROR: {type(e).__name__} - {str(e)}"
+                print(f"❌ Error processing Customer internal ID {cid}: {e}")
+#            finally:
+#                # Log the result, using the name directly from the CSV
+#                log_customer_result(
+#                    RESULTS_CSV, cid, final_name, screenshot_filename, status
+#                )
+
+    finally:
+        driver.quit()
+        print("\n✅ Script finished.")
+
+
+if __name__ == "__main__":
+    main()
